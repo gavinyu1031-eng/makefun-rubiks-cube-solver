@@ -1,4 +1,5 @@
-// Rubik's Cube solver for make.fun's rubiks-cube-solver-01: a multi-view two-phase solver.
+// Rubik's Cube solver for make.fun's rubiks-cube-solver-01: a multi-view two-phase solver
+// with a premove (neighbour) attack as its final stage.
 //
 // The cubie model, the two-phase coordinates, move tables, pruning tables and the core IDA* search are
 // adapted from make.fun's house baseline "two-phase 1.0.0" (baselines/two-phase/ in the competition kit),
@@ -14,6 +15,13 @@
 //     runs of the program on the same set produce byte-identical outputs.
 //   * A final pass shortens each solution by merging same-face neighbours made adjacent by commuting
 //     opposite-face moves (U<->D, R<->L, F<->B), which the raw two-phase output can contain.
+//   * Stage C, the premove attack: two-phase decompositions plateau at 19-20 moves on hard cubes --
+//     no view, traversal order or extra budget within reach changes that (a single view probed with
+//     300M nodes finds nothing shorter). But a cube one move away is a different two-phase problem
+//     whose tree may hold a shorter decomposition: for each of the 18 moves m, the solver searches
+//     the neighbour cube C+m (and its inverse) for a solution of at most best-2 moves; prepending m
+//     then solves C in best-1. Neighbours are tried in order of their phase-1 distance, each with a
+//     small first-solution search, under their own deterministic node budgets.
 //
 // The program reads only /input (MAKEFUN_INPUT_DIR) and writes only /output (MAKEFUN_OUTPUT_DIR).
 // It reads no clock, no environment and no network: its answers are a pure function of the input set.
@@ -656,6 +664,9 @@ const CUBE_NODE_CAP = 11500000; // per cube, all views and stages together
 const SET_NODE_BUDGET = 115000000; // whole set; spent only via returned node counts, so it is deterministic
 const LENGTH_FLOOR = 15; // below 15 no scored cube can gain: par is at most 16, and 15 already pays 897+ of 1000
 const SWEEP_NODES = 800000; // stage A: one short deepening call per view
+const ATTACK_CALL_NODES = 2000000; // stage C: per-neighbour first-solution search cap
+const ATTACK_CUBE_CAP = 55000000; // stage C: per-cube neighbour-attack budget
+const SET_ATTACK_BUDGET = 190000000; // stage C: whole-set neighbour-attack budget
 const DEEP_VIEWS = 2; // stage B: the two most promising views get one long call each
 
 let setSpent = 0;
@@ -687,6 +698,14 @@ function buildVariants(facelets) {
     });
   }
   return variants;
+}
+
+let setAttackSpent = 0;
+
+/** The phase-1 distance of a cube under the solver's own tables (cheap neighbour ranking). */
+function dist1Of(c) {
+  const slice = (COORD.FRtoBR.get(c) / 24) | 0;
+  return Math.max(T.sliceFlip[N_SLICE1 * COORD.flip.get(c) + slice], T.sliceTwist[N_SLICE1 * COORD.twist.get(c) + slice]);
 }
 
 /** The shortest solution of one cube the budgets buy, as move numbers in the cube's own frame. */
@@ -749,6 +768,43 @@ function solveCube(facelets, cubeIndex) {
     if (left <= 0) break;
     // First finalist gets 55% of what is left; the last one gets all of it, so the cube's cap is used up.
     deepen(finalists[k], k === finalists.length - 1 ? left : Math.max(1, Math.floor(left * 0.55)));
+  }
+
+  // Stage C: the premove attack (see the header). Only cubes still at 20+ moves are attacked:
+  // a shorter incumbent would need a neighbour solution two moves under it, which the attack's
+  // small searches do not reach in practice. Attack nodes are budgeted separately from the
+  // two-phase budgets above, again purely by returned node counts.
+  if (best && best.length >= 20) {
+    const target = best.length - 2;
+    const base = Cube.fromFacelets(facelets);
+    const combos = [];
+    for (let m = 0; m < 18; m++) {
+      const turned = base.clone().turn(m);
+      for (const inv of [false, true]) {
+        const cc = inv ? inverseCube(turned) : turned;
+        combos.push({ m, inv, cc, d1: dist1Of(cc) });
+      }
+    }
+    combos.sort((a, b) => a.d1 - b.d1 || a.m - b.m || (a.inv ? 1 : 0) - (b.inv ? 1 : 0));
+    let attackSpent = 0;
+    for (const combo of combos) {
+      const room = Math.min(ATTACK_CUBE_CAP - attackSpent, SET_ATTACK_BUDGET - setAttackSpent);
+      if (room <= 0) break;
+      const r = solve(combo.cc, { maxLength: target, nodes: Math.min(ATTACK_CALL_NODES, room), first: true });
+      attackSpent += r.nodes;
+      setAttackSpent += r.nodes;
+      if (r.moves) {
+        let seq = combo.inv ? r.moves.slice().reverse().map((x) => ((x / 3) | 0) * 3 + INV_POWER[x % 3]) : r.moves.slice();
+        seq = [combo.m].concat(seq);
+        const cand = reduceMoves(seq);
+        // The splice is exact by construction; the replay check is a safety net, never a filter
+        // the search depends on -- a candidate that fails it is simply dropped.
+        if (cand.length < best.length && base.clone().apply(cand).isSolved()) {
+          best = cand;
+          break;
+        }
+      }
+    }
   }
   return best;
 }
